@@ -1,0 +1,32 @@
+{
+  "skill_name": "事故事件数据分析",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "最近30天各类型事故数量统计",
+      "expected_output": "统计最近30天不同类型事故的数量分布，包含SQL查询、指标计算和趋势分析",
+      "metrics": [
+        {"name": "事故总数", "field": "id", "method": "count"},
+        {"name": "各类型占比", "field": "event_type", "method": "ratio"}
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "按严重程度统计最近3个月的事故趋势",
+      "expected_output": "按严重程度分级展示近3个月的事故变化趋势，包含月度对比分析",
+      "metrics": [
+        {"name": "每月事故数", "field": "event_time", "method": "group_by_month"},
+        {"name": "严重度分布", "field": "severity", "method": "distribution"}
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "各部门事故数量排名，找出高风险部门",
+      "expected_output": "按部门统计事故数量并排名，识别高风险部门并给出改进建议",
+      "metrics": [
+        {"name": "部门事故数", "field": "department", "method": "group_by"},
+        {"name": "严重事故占比", "field": "severity", "method": "ratio"}
+      ]
+    }
+  ]
+}

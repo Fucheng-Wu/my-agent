@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """
-my-agent.py - 完整功能的 Coding Agent
+data_analysis_agent.py - 完整的数据分析智能体
 
-整合了以下功能：
-- Todo管理: 多步骤任务规划和跟踪
-- 子代理: 任务委托和上下文隔离
-- 上下文压缩: 大输出持久化和对话压缩
+功能模块：
+1. NL2SQL: 理解用户意图，生成并执行SQL
+2. 指标计算: 生成代码执行，输出结构化JSON
+3. 基础工具: bash, read, write, edit, todo, task, compact
+
+新增工具：
+- nl2sql: 自然语言转SQL并执行
+- calculate_metrics: 统计指标计算
 """
 
 import json
 import os
-import re
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,22 +29,16 @@ if os.getenv("ANTHROPIC_BASE_URL"):
     os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
 
 WORKDIR = Path.cwd()
+
+# 初始化Anthropic客户端
+base_url = os.getenv("ANTHROPIC_BASE_URL")
+api_key = os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")
 client = Anthropic(
-    base_url=os.getenv("ANTHROPIC_BASE_URL"),
-    auth_token=os.getenv("ANTHROPIC_AUTH_TOKEN"),
-    api_key=os.getenv("ANTHROPIC_API_KEY")
-)
-MODEL = os.environ["MODEL_ID"]
+    base_url=base_url,
+    api_key=api_key
+) if base_url else Anthropic(api_key=api_key)
 
-# ============ 系统提示 ============
-SYSTEM = f"""You are a coding agent at {WORKDIR}.
-Use the todo tool for multi-step work.
-Use the task tool to delegate exploration or subtasks.
-Use the compact tool if the conversation gets too long.
-Keep exactly one step in_progress when a task has multiple steps.
-Refresh the plan as work advances."""
-
-SUBAGENT_SYSTEM = f"You are a coding subagent at {WORKDIR}. Complete the given task, then summarize your findings."
+MODEL = os.environ.get("MODEL_ID", "claude-sonnet-4-6")
 
 # ============ 配置常量 ============
 PLAN_REMINDER_INTERVAL = 3
@@ -51,8 +49,18 @@ PREVIEW_CHARS = 2000
 TRANSCRIPT_DIR = WORKDIR / ".transcripts"
 TOOL_RESULTS_DIR = WORKDIR / ".task_outputs" / "tool-results"
 
+SYSTEM = f"""You are a data analysis agent at {WORKDIR}.
+Use the todo tool for multi-step work.
+Use the nl2sql tool to execute natural language SQL queries.
+Use the calculate_metrics tool to compute statistical metrics.
+Use the compact tool if the conversation gets too long.
+Keep exactly one step in_progress when a task has multiple steps.
+Refresh the plan as work advances."""
 
-# ============ 数据类 ============
+SUBAGENT_SYSTEM = f"You are a coding subagent at {WORKDIR}. Complete the given task, then summarize your findings."
+
+
+# ============ 数据结构 ============
 @dataclass
 class PlanItem:
     content: str
@@ -127,7 +135,7 @@ class TodoManager:
         for item in self.state.items:
             marker = {
                 "pending": "[ ]",
-                "in_progress": ">",
+                "in_progress": "[>]",
                 "completed": "[x]",
             }[item.status]
             line = f"{marker} {item.content}"
@@ -140,7 +148,6 @@ class TodoManager:
         return "\n".join(lines)
 
 
-# 全局实例
 TODO = TodoManager()
 
 
@@ -171,7 +178,7 @@ def persist_large_output(tool_use_id: str, output: str) -> str:
     TOOL_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     stored_path = TOOL_RESULTS_DIR / f"{tool_use_id}.txt"
     if not stored_path.exists():
-        stored_path.write_text(output)
+        stored_path.write_text(output, encoding='utf-8')
 
     preview = output[:PREVIEW_CHARS]
     rel_path = stored_path.relative_to(WORKDIR)
@@ -212,7 +219,7 @@ def micro_compact(messages: list) -> list:
 def write_transcript(messages: list) -> Path:
     TRANSCRIPT_DIR.mkdir(parents=True, exist_ok=True)
     path = TRANSCRIPT_DIR / f"transcript_{int(time.time())}.jsonl"
-    with path.open("w") as handle:
+    with path.open("w", encoding='utf-8') as handle:
         for message in messages:
             handle.write(json.dumps(message, default=str) + "\n")
     return path
@@ -262,7 +269,7 @@ def compact_history(messages: list, state: CompactState, focus: str | None = Non
     }]
 
 
-# ============ 工具实现 ============
+# ============ 基础工具函数 ============
 def run_bash(command: str, tool_use_id: str) -> str:
     dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
     if any(d in command for d in dangerous):
@@ -288,7 +295,7 @@ def run_bash(command: str, tool_use_id: str) -> str:
 def run_read(path: str, tool_use_id: str, state: CompactState, limit: int = None) -> str:
     try:
         track_recent_file(state, path)
-        lines = safe_path(path).read_text().splitlines()
+        lines = safe_path(path).read_text(encoding='utf-8').splitlines()
         if limit and limit < len(lines):
             lines = lines[:limit] + [f"... ({len(lines) - limit} more)"]
         output = "\n".join(lines)
@@ -301,7 +308,7 @@ def run_write(path: str, content: str) -> str:
     try:
         fp = safe_path(path)
         fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_text(content)
+        fp.write_text(content, encoding='utf-8')
         return f"Wrote {len(content)} bytes to {path}"
     except Exception as e:
         return f"Error: {e}"
@@ -310,10 +317,10 @@ def run_write(path: str, content: str) -> str:
 def run_edit(path: str, old_text: str, new_text: str) -> str:
     try:
         fp = safe_path(path)
-        content = fp.read_text()
+        content = fp.read_text(encoding='utf-8')
         if old_text not in content:
             return f"Error: Text not found in {path}"
-        fp.write_text(content.replace(old_text, new_text, 1))
+        fp.write_text(content.replace(old_text, new_text, 1), encoding='utf-8')
         return f"Edited {path}"
     except Exception as e:
         return f"Error: {e}"
@@ -322,7 +329,6 @@ def run_edit(path: str, old_text: str, new_text: str) -> str:
 # ============ 子代理 ============
 def run_subagent(prompt: str) -> str:
     """Spawn a child agent with fresh messages=[]."""
-    # 子代理使用的基础工具（不包含 task 工具，防止递归）
     child_tools = [
         {
             "name": "bash",
@@ -346,7 +352,6 @@ def run_subagent(prompt: str) -> str:
         },
     ]
 
-    # 工具处理器
     tool_handlers = {
         "bash": lambda **kw: run_bash(kw["command"], "child_bash"),
         "read_file": lambda **kw: run_read(kw["path"], "child_read", CompactState(), kw.get("limit")),
@@ -355,7 +360,7 @@ def run_subagent(prompt: str) -> str:
     }
 
     sub_messages = [{"role": "user", "content": prompt}]
-    for _ in range(30):  # safety limit
+    for _ in range(30):
         response = client.messages.create(
             model=MODEL,
             system=SUBAGENT_SYSTEM,
@@ -378,32 +383,158 @@ def run_subagent(prompt: str) -> str:
                 })
         sub_messages.append({"role": "user", "content": results})
 
-    # Only the final text returns to the parent -- child context is discarded
     return "".join(b.text for b in response.content if hasattr(b, "text")) or "(no summary)"
 
 
-# ============ Agent模板 ============
-class AgentTemplate:
-    """Parse agent definition from markdown frontmatter."""
-    def __init__(self, path):
-        self.path = Path(path)
-        self.name = self.path.stem
-        self.config = {}
-        self.system_prompt = ""
-        self._parse()
+# ============ 新增：数据分析专用工具 ============
 
-    def _parse(self):
-        text = self.path.read_text()
-        match = re.match(r"^---\s*\n(.*?)\n---\s*\n(.*)", text, re.DOTALL)
-        if not match:
-            self.system_prompt = text
-            return
-        for line in match.group(1).splitlines():
-            if ":" in line:
-                k, _, v = line.partition(":")
-                self.config[k.strip()] = v.strip()
-        self.system_prompt = match.group(2).strip()
-        self.name = self.config.get("name", self.name)
+def run_nl2sql(query: str) -> str:
+    """执行自然语言转SQL查询"""
+    # 创建临时脚本来执行nl2sql
+    temp_script = f'''import sys
+sys.path.insert(0, r"{WORKDIR}")
+from nl2sql import NL2SQL
+import json
+
+try:
+    with NL2SQL() as nl2sql:
+        sql = nl2sql._generate_sql({repr(query)})
+        result = nl2sql.execute({repr(query)})
+        output = {{
+            "success": True,
+            "sql": sql,
+            "result": result,
+            "row_count": len(result)
+        }}
+        print(json.dumps(output, ensure_ascii=False, default=str))
+except Exception as e:
+    output = {{
+        "success": False,
+        "error": str(e)
+    }}
+    print(json.dumps(output, ensure_ascii=False))
+'''
+
+    try:
+        # 使用UTF-8编码写入临时文件
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False, encoding='utf-8') as f:
+            f.write(temp_script)
+            temp_path = f.name
+
+        # 设置环境变量确保UTF-8编码
+        env = os.environ.copy()
+        env['PYTHONIOENCODING'] = 'utf-8'
+
+        process = subprocess.run(
+            ['python', temp_path],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+            encoding='utf-8'
+        )
+
+        os.unlink(temp_path)
+
+        if process.returncode != 0:
+            return f"Error: {process.stderr[:500]}"
+
+        output = process.stdout.strip()
+        # 找到JSON输出
+        for line in output.split('\n'):
+            line = line.strip()
+            if line.startswith('{') and line.endswith('}'):
+                try:
+                    data = json.loads(line)
+                    if data.get("success"):
+                        return (
+                            f"✅ SQL生成成功\n"
+                            f"\n📋 SQL语句:\n{data['sql']}\n"
+                            f"\n📊 查询结果:\n"
+                            f"- 返回行数: {data['row_count']}\n"
+                            f"- 数据样本:\n{json.dumps(data['result'][:5], ensure_ascii=False, indent=2, default=str)[:2000]}"
+                        )
+                    else:
+                        return f"❌ 错误: {data.get('error', 'Unknown error')}"
+                except json.JSONDecodeError:
+                    continue
+
+        return f"Error: Unexpected output format\n{output[:500]}"
+
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+
+def run_calculate_metrics(sql: str, metrics: list) -> str:
+    """执行指标计算"""
+    # 创建临时脚本来执行metrics_calculator
+    temp_script = f'''import sys
+sys.path.insert(0, r"{WORKDIR}")
+from metrics_calculator import MetricsCalculator
+import json
+
+try:
+    with MetricsCalculator() as calc:
+        result = calc.calculate(
+            sql={repr(sql)},
+            metrics={metrics}
+        )
+        print(json.dumps(result, ensure_ascii=False, default=str))
+except Exception as e:
+    error_result = {{
+        "success": False,
+        "error": str(e)
+    }}
+    print(json.dumps(error_result, ensure_ascii=False))
+'''
+
+    try:
+        # 使用UTF-8编码写入临时文件
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False, encoding='utf-8') as f:
+            f.write(temp_script)
+            temp_path = f.name
+
+        # 设置环境变量确保UTF-8编码
+        env = os.environ.copy()
+        env['PYTHONIOENCODING'] = 'utf-8'
+
+        process = subprocess.run(
+            ['python', temp_path],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
+            encoding='utf-8'
+        )
+
+        os.unlink(temp_path)
+
+        if process.returncode != 0:
+            return f"Error: {process.stderr[:500]}"
+
+        output = process.stdout.strip()
+        try:
+            data = json.loads(output)
+        except json.JSONDecodeError:
+            return f"Error: Invalid JSON output\n{output[:500]}"
+
+        if data.get("success", True):
+            metrics_str = "\n".join([
+                f"  • {m.get('name', '未知')}: {m.get('value', 'N/A')} {m.get('unit', '')}"
+                for m in data.get('metrics', [])
+            ])
+
+            return (
+                f"✅ 指标计算成功\n"
+                f"\n📊 计算指标:\n{metrics_str}\n"
+                f"\n📋 生成代码:\n```python\n{data.get('code', 'No code generated')[:500]}...\n```\n"
+                f"\n📊 数据样本:\n{json.dumps(data.get('data', [])[:3], ensure_ascii=False, indent=2, default=str)[:1000]}"
+            )
+        else:
+            return f"❌ 错误: {data.get('error', 'Unknown error')}"
+
+    except Exception as e:
+        return f"Error: {str(e)}"
 
 
 # ============ 工具定义 ============
@@ -531,169 +662,8 @@ TOOLS = [
 
 
 # ============ 工具执行器 ============
-# 初始化外部工具
-_NL2SQL_TOOL = None
-_METRICS_CALCULATOR = None
-
-def get_nl2sql_tool():
-    """获取或初始化NL2SQL工具"""
-    global _NL2SQL_TOOL
-    if _NL2SQL_TOOL is None:
-        from data_analysis_agent import NL2SQLTool
-        _NL2SQL_TOOL = NL2SQLTool()
-    return _NL2SQL_TOOL
-
-def get_metrics_calculator():
-    """获取或初始化指标计算工具"""
-    global _METRICS_CALCULATOR
-    if _METRICS_CALCULATOR is None:
-        from data_analysis_agent import MetricsCalculatorTool
-        _METRICS_CALCULATOR = MetricsCalculatorTool()
-    return _METRICS_CALCULATOR
-
-def run_nl2sql(query: str) -> str:
-    """执行自然语言转SQL查询"""
-    import json
-    import subprocess
-    import tempfile
-    import os
-
-    # 创建临时脚本来执行nl2sql
-    temp_script = f"""
-import sys
-sys.path.insert(0, r'{WORKDIR}')
-from nl2sql import NL2SQL
-import json
-
-try:
-    with NL2SQL() as nl2sql:
-        # 生成SQL
-        sql = nl2sql._generate_sql({repr(query)})
-        # 执行查询
-        result = nl2sql.execute({repr(query)})
-
-        output = {{
-            "success": True,
-            "sql": sql,
-            "result": result,
-            "row_count": len(result)
-        }}
-        print(json.dumps(output, ensure_ascii=False, default=str))
-except Exception as e:
-    output = {{
-        "success": False,
-        "error": str(e)
-    }}
-    print(json.dumps(output, ensure_ascii=False))
-"""
-
-    try:
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False) as f:
-            f.write(temp_script)
-            temp_path = f.name
-
-        process = subprocess.run(
-            ['python', temp_path],
-            capture_output=True,
-            text=True,
-            timeout=60
-        )
-
-        os.unlink(temp_path)
-
-        if process.returncode != 0:
-            return f"Error: {process.stderr[:500]}"
-
-        output = process.stdout.strip()
-        # 找到JSON输出
-        for line in output.split('\n'):
-            line = line.strip()
-            if line.startswith('{') and line.endswith('}'):
-                data = json.loads(line)
-                if data.get("success"):
-                    return (
-                        f"✅ SQL生成成功\n"
-                        f"\n📋 SQL语句:\n{data['sql']}\n"
-                        f"\n📊 查询结果:\n"
-                        f"- 返回行数: {data['row_count']}\n"
-                        f"- 数据样本:\n{json.dumps(data['result'][:5], ensure_ascii=False, indent=2, default=str)[:1000]}"
-                    )
-                else:
-                    return f"❌ 错误: {data.get('error', 'Unknown error')}"
-
-        return f"Error: Unexpected output format\n{output[:500]}"
-
-    except Exception as e:
-        return f"Error: {str(e)}"
-
-def run_calculate_metrics(sql: str, metrics: list) -> str:
-    """执行指标计算"""
-    import json
-    import subprocess
-    import tempfile
-    import os
-
-    # 创建临时脚本来执行metrics_calculator
-    temp_script = f"""
-import sys
-sys.path.insert(0, r'{WORKDIR}')
-from metrics_calculator import MetricsCalculator
-import json
-
-try:
-    with MetricsCalculator() as calc:
-        result = calc.calculate(
-            sql={repr(sql)},
-            metrics={metrics}
-        )
-        print(json.dumps(result, ensure_ascii=False, default=str))
-except Exception as e:
-    error_result = {{
-        "success": False,
-        "error": str(e)
-    }}
-    print(json.dumps(error_result, ensure_ascii=False))
-"""
-
-    try:
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False) as f:
-            f.write(temp_script)
-            temp_path = f.name
-
-        process = subprocess.run(
-            ['python', temp_path],
-            capture_output=True,
-            text=True,
-            timeout=120
-        )
-
-        os.unlink(temp_path)
-
-        if process.returncode != 0:
-            return f"Error: {process.stderr[:500]}"
-
-        output = process.stdout.strip()
-        data = json.loads(output)
-
-        if data.get("success", True):
-            metrics_str = "\n".join([
-                f"  • {m.get('name', '未知')}: {m.get('value', 'N/A')} {m.get('unit', '')}"
-                for m in data.get('metrics', [])
-            ])
-
-            return (
-                f"✅ 指标计算成功\n"
-                f"\n📊 计算指标:\n{metrics_str}\n"
-                f"\n📋 生成代码:\n```python\n{data.get('code', 'No code generated')[:500]}...\n```\n"
-                f"\n📊 数据样本:\n{json.dumps(data.get('data', [])[:3], ensure_ascii=False, indent=2, default=str)[:500]}"
-            )
-        else:
-            return f"❌ 错误: {data.get('error', 'Unknown error')}"
-
-    except Exception as e:
-        return f"Error: {str(e)}"
-
-def execute_tool(block, state: CompactState) -> str:
+def execute_tool(block, state) -> str:
+    """执行工具调用"""
     if block.name == "bash":
         return run_bash(block.input["command"], block.id)
     if block.name == "read_file":
@@ -732,10 +702,8 @@ def extract_text(content) -> str:
 # ============ 主循环 ============
 def agent_loop(messages: list, state: CompactState) -> None:
     while True:
-        # 微压缩旧工具结果
         messages[:] = micro_compact(messages)
 
-        # 自动压缩检查
         if estimate_context_size(messages) > CONTEXT_LIMIT:
             print("[auto compact]")
             messages[:] = compact_history(messages, state)
@@ -784,7 +752,6 @@ def agent_loop(messages: list, state: CompactState) -> None:
 
         messages.append({"role": "user", "content": results})
 
-        # Todo提醒
         if used_todo:
             TODO.state.rounds_since_update = 0
         else:
@@ -793,7 +760,6 @@ def agent_loop(messages: list, state: CompactState) -> None:
             if reminder:
                 results.insert(0, {"type": "text", "text": reminder})
 
-        # 手动压缩
         if manual_compact:
             print("[manual compact]")
             messages[:] = compact_history(messages, state, focus=compact_focus)
@@ -805,17 +771,19 @@ if __name__ == "__main__":
     compact_state = CompactState()
 
     print("=" * 60)
-    print("My Agent - 完整功能 Coding Agent")
+    print("数据分析智能体 - Data Analysis Agent")
     print("=" * 60)
     print("\n功能:")
     print("  - todo: 多步骤任务规划")
     print("  - task: 子代理委托")
     print("  - compact: 上下文压缩")
+    print("  - nl2sql: 自然语言转SQL")
+    print("  - calculate_metrics: 统计指标计算")
     print("\n输入 'q' 或 Ctrl+C 退出\n")
 
     while True:
         try:
-            query = input("\033[36mmy-agent >> \033[0m")
+            query = input("\033[36magent >> \033[0m")
         except (EOFError, KeyboardInterrupt):
             break
         if query.strip().lower() in ("q", "exit", ""):

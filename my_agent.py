@@ -6,6 +6,7 @@ my-agent.py - 完整功能的 Coding Agent
 - Todo管理: 多步骤任务规划和跟踪
 - 子代理: 任务委托和上下文隔离
 - 上下文压缩: 大输出持久化和对话压缩
+- 技能加载: 按需发现和加载专业技能
 """
 
 import json
@@ -31,14 +32,87 @@ client = Anthropic(
     api_key=os.getenv("ANTHROPIC_API_KEY")
 )
 MODEL = os.environ["MODEL_ID"]
+SKILLS_DIR = WORKDIR / "skills"
+
+# ============ 技能系统 ============
+@dataclass
+class SkillManifest:
+    name: str
+    description: str
+    path: Path
+
+
+@dataclass
+class SkillDocument:
+    manifest: SkillManifest
+    body: str
+
+
+class SkillRegistry:
+    def __init__(self, skills_dir: Path):
+        self.skills_dir = skills_dir
+        self.documents: dict[str, SkillDocument] = {}
+        self._load_all()
+
+    def _load_all(self) -> None:
+        if not self.skills_dir.exists():
+            return
+
+        for path in sorted(self.skills_dir.rglob("SKILL.md")):
+            meta, body = self._parse_frontmatter(path.read_text())
+            name = meta.get("name", path.parent.name)
+            description = meta.get("description", "No description")
+            manifest = SkillManifest(name=name, description=description, path=path)
+            self.documents[name] = SkillDocument(manifest=manifest, body=body.strip())
+
+    def _parse_frontmatter(self, text: str) -> tuple[dict, str]:
+        match = re.match(r"^---\n(.*?)\n---\n(.*)", text, re.DOTALL)
+        if not match:
+            return {}, text
+
+        meta = {}
+        for line in match.group(1).strip().splitlines():
+            if ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            meta[key.strip()] = value.strip()
+        return meta, match.group(2)
+
+    def describe_available(self) -> str:
+        if not self.documents:
+            return "(no skills available)"
+        lines = []
+        for name in sorted(self.documents):
+            manifest = self.documents[name].manifest
+            lines.append(f"- {manifest.name}: {manifest.description}")
+        return "\n".join(lines)
+
+    def load_full_text(self, name: str) -> str:
+        document = self.documents.get(name)
+        if not document:
+            known = ", ".join(sorted(self.documents)) or "(none)"
+            return f"Error: Unknown skill '{name}'. Available skills: {known}"
+
+        return (
+            f"<skill name=\"{document.manifest.name}\">\n"
+            f"{document.body}\n"
+            "</skill>"
+        )
+
+
+SKILL_REGISTRY = SkillRegistry(SKILLS_DIR)
 
 # ============ 系统提示 ============
 SYSTEM = f"""You are a coding agent at {WORKDIR}.
 Use the todo tool for multi-step work.
 Use the task tool to delegate exploration or subtasks.
 Use the compact tool if the conversation gets too long.
+Use load_skill when a task needs specialized instructions before you act.
 Keep exactly one step in_progress when a task has multiple steps.
-Refresh the plan as work advances."""
+Refresh the plan as work advances.
+
+Skills available:
+{SKILL_REGISTRY.describe_available()}"""
 
 SUBAGENT_SYSTEM = f"You are a coding subagent at {WORKDIR}. Complete the given task, then summarize your findings."
 
@@ -486,6 +560,15 @@ TOOLS = [
             "properties": {"focus": {"type": "string"}},
         },
     },
+    {
+        "name": "load_skill",
+        "description": "Load the full body of a named skill into the current context.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    },
 ]
 
 
@@ -507,6 +590,8 @@ def execute_tool(block, state: CompactState) -> str:
         return run_subagent(prompt)
     if block.name == "compact":
         return "Compacting conversation..."
+    if block.name == "load_skill":
+        return SKILL_REGISTRY.load_full_text(block.input["name"])
     return f"Unknown tool: {block.name}"
 
 
